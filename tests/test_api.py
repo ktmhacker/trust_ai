@@ -118,3 +118,21 @@ def test_tables_survive_the_injection_attempts(client):
 def test_overlong_input_is_rejected_not_truncated(client):
     res = client.post("/screen", json={"package": "x" * 5000})
     assert res.status_code == 422
+
+
+def test_audit_log_failure_does_not_cost_the_caller_a_verdict(client, monkeypatch):
+    """Screening must survive a broken audit trail.
+
+    Regression: record_screening used to let the exception escape, turning a
+    correctly-computed verdict into a 500.
+    """
+    import app.main as main
+
+    monkeypatch.setattr(
+        main.repository,
+        "record_screening",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("audit DB unavailable")),
+    )
+    res = client.post("/screen", json={"package": "com.hdfcc.bank"})
+    assert res.status_code == 200
+    assert res.json()["verdict"] == "Malicious"

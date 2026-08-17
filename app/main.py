@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,8 @@ from .db import get_db, init_db, SessionLocal
 from .detection.engine import screen as run_screening
 from .schemas import AppOut, HealthResponse, ScreenRequest, ScreenResponse
 from .seed import seed_database
+
+logger = logging.getLogger("trustapp")
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -71,14 +74,31 @@ def screen_app(payload: ScreenRequest, db: Session = Depends(get_db)) -> ScreenR
         intel,
     )
 
-    repository.record_screening(
-        db,
-        package=record.package,
-        verdict=result.verdict,
-        band=result.band,
-        score=result.score,
-        reasons=[r.as_dict() for r in result.reasons],
-    )
+    # The verdict is already computed and correct. Losing it because an audit
+    # row would not commit trades a working answer for a 500, so the audit
+    # write can fail the request only into the log, never into the response.
+    # Guarded here as well as inside record_screening: this is the policy, and
+    # it must hold however that call fails.
+    try:
+        audited = repository.record_screening(
+            db,
+            package=record.package,
+            verdict=result.verdict,
+            band=result.band,
+            score=result.score,
+            reasons=[r.as_dict() for r in result.reasons],
+        )
+    except Exception:
+        logger.exception("audit log write raised for package=%s", record.package)
+        audited = False
+
+    if not audited:
+        logger.error(
+            "audit trail incomplete: package=%s verdict=%s was screened but not "
+            "recorded; verdict still returned to caller",
+            record.package,
+            result.verdict,
+        )
 
     return ScreenResponse(
         app=AppOut.model_validate(record),

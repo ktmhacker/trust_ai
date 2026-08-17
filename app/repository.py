@@ -98,18 +98,31 @@ def load_threat_intel(db: Session) -> ThreatIntel:
 
 def record_screening(
     db: Session, package: str, verdict: str, band: str, score: int, reasons: list[dict]
-) -> None:
-    """Append to the audit trail. Never blocks the response on failure."""
-    db.add(
-        ScreeningLog(
-            package_queried=package,
-            verdict=verdict,
-            band=band,
-            score=score,
-            reasons=reasons,
+) -> bool:
+    """Append to the audit trail. Returns True if the write succeeded.
+
+    A failure here must not cost the caller their verdict: the screening result
+    is already computed and correct, and losing it because an audit row would
+    not commit trades a working answer for a 500. The failure is swallowed and
+    reported to the caller, which logs it — silently dropping an audit write
+    would be its own security problem (STRIDE: repudiation).
+    """
+    try:
+        db.add(
+            ScreeningLog(
+                package_queried=package,
+                verdict=verdict,
+                band=band,
+                score=score,
+                reasons=reasons,
+            )
         )
-    )
-    db.commit()
+        db.commit()
+        return True
+    except Exception:
+        # Roll back so the session stays usable for the rest of the request.
+        db.rollback()
+        return False
 
 
 def count_apps(db: Session) -> int:
