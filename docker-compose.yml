@@ -1,0 +1,33 @@
+# Local development against Postgres, matching the Render runtime.
+# Not used by the Render deploy — see render.yaml.
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: trustapp
+      POSTGRES_PASSWORD: trustapp
+      POSTGRES_DB: trustapp
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trustapp"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  web:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg2://trustapp:trustapp@db:5432/trustapp
+      APP_ENV: development
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

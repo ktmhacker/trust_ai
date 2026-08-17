@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: pytest
+        run: pytest -q
+
+  security:
+    runs-on: ubuntu-latest
+    # Advisory: a new CVE in a transitive dependency must not block a working
+    # deploy. Findings are visible in the job log and summary.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: Bandit (static analysis)
+        run: bandit -r app/ -ll
+
+      - name: pip-audit (dependency CVEs)
+        run: pip-audit --requirement requirements.txt

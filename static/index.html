@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TrustApp AI — Mobile App Threat Screening</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header>
+    <h1>TrustApp&nbsp;AI</h1>
+    <p class="tagline">
+      Screens an app's metadata and permissions for known-malicious signatures,
+      high-risk permission patterns, and package-name spoofing.
+    </p>
+  </header>
+
+  <main>
+    <section class="panel">
+      <label for="app-input">App package or name</label>
+      <div class="row">
+        <input id="app-input" list="app-list" autocomplete="off"
+               placeholder="com.hdfcc.bank">
+        <datalist id="app-list"></datalist>
+        <button id="screen-btn">Screen</button>
+      </div>
+      <p class="hint">
+        Try <button class="link" data-pkg="com.hdfcc.bank">com.hdfcc.bank</button>
+        (spoofed bank) ·
+        <button class="link" data-pkg="com.whatsapp">com.whatsapp</button> ·
+        <button class="link" data-pkg="com.battery.saverpro">com.battery.saverpro</button>
+      </p>
+    </section>
+
+    <section id="result" class="hidden">
+      <div id="band" class="band">
+        <div class="band-verdict"><span id="verdict"></span></div>
+        <div class="band-meta">
+          risk score <strong id="score"></strong>/100 ·
+          <span id="app-package"></span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>App metadata</h2>
+        <dl class="meta">
+          <dt>Name</dt><dd id="meta-name"></dd>
+          <dt>Publisher</dt><dd id="meta-publisher"></dd>
+          <dt>Signature</dt><dd id="meta-signature"></dd>
+          <dt>Source</dt><dd id="meta-source"></dd>
+          <dt>Permissions</dt><dd id="meta-permissions"></dd>
+        </dl>
+      </div>
+
+      <div class="panel">
+        <h2>Why — signals that fired</h2>
+        <p id="no-reasons" class="hidden muted">
+          No risk signals fired. Nothing to report.
+        </p>
+        <ul id="reasons"></ul>
+        <p id="capped-note" class="hidden muted"></p>
+      </div>
+    </section>
+
+    <p id="error" class="error hidden"></p>
+  </main>
+
+  <footer>
+    Threat data is a <strong>seeded stub</strong>, not a live feed.
+    Verdicts are explainable rules, not a model.
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

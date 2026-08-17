@@ -1,0 +1,76 @@
+from datetime import datetime, timezone
+
+from sqlalchemy import JSON, DateTime, Integer, String, Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class App(Base):
+    """A screenable app and its metadata. Seeded stub data — see README."""
+
+    __tablename__ = "apps"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(200), index=True)
+    package: Mapped[str] = mapped_column(String(200), unique=True, index=True)
+    publisher: Mapped[str] = mapped_column(String(200))
+    signature: Mapped[str] = mapped_column(String(200), index=True)
+    permissions: Mapped[list] = mapped_column(JSON, default=list)
+    source: Mapped[str] = mapped_column(String(50), default="unknown")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class AllowlistPublisher(Base):
+    """Known-good package -> publisher. The reference set for spoof detection."""
+
+    __tablename__ = "allowlist_publishers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    package: Mapped[str] = mapped_column(String(200), unique=True, index=True)
+    publisher: Mapped[str] = mapped_column(String(200))
+
+
+class BlocklistSignature(Base):
+    """Known-malware signing certificates."""
+
+    __tablename__ = "blocklist_signatures"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    signature: Mapped[str] = mapped_column(String(200), unique=True, index=True)
+    malware_family: Mapped[str] = mapped_column(String(200))
+
+
+class DangerousCombo(Base):
+    """A permission-combination rule.
+
+    Stored as data, not as a Python constant, so adding a detection rule is a
+    row insert rather than a code change.
+    """
+
+    __tablename__ = "dangerous_combos"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    permissions: Mapped[list] = mapped_column(JSON)
+    weight: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(Text)
+
+
+class ScreeningLog(Base):
+    """Audit trail: every screening decision, with the reasons that produced it."""
+
+    __tablename__ = "screening_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    package_queried: Mapped[str] = mapped_column(String(200), index=True)
+    verdict: Mapped[str] = mapped_column(String(20))
+    band: Mapped[str] = mapped_column(String(20))
+    score: Mapped[int] = mapped_column(Integer)
+    reasons: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

@@ -1,0 +1,118 @@
+# All database reads live here.
+#
+# Every query is parameterized. User-supplied values (package names, search
+# terms) reach the database only as bound parameters, never through string
+# interpolation — SQLAlchemy's `select(...).where(Col == value)` emits a bound
+# placeholder, and the one hand-written statement uses `text()` with `:binds`.
+# See tests/test_api.py for the injection-attempt regression test.
+
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session
+
+from .detection.engine import ThreatIntel
+from .detection.publisher import build_trusted_signatures
+from .models import (
+    AllowlistPublisher,
+    App,
+    BlocklistSignature,
+    DangerousCombo,
+    ScreeningLog,
+)
+
+
+def get_app_by_package(db: Session, package: str) -> App | None:
+    stmt = select(App).where(App.package == package)   # bound parameter
+    return db.execute(stmt).scalar_one_or_none()
+
+
+def get_app_by_name(db: Session, name: str) -> App | None:
+    """Case-insensitive exact match on display name."""
+    stmt = select(App).where(func.lower(App.name) == name.strip().lower())
+    return db.execute(stmt).scalars().first()
+
+
+def search_apps(db: Session, query: str, limit: int = 20) -> list[App]:
+    """Substring search for the frontend picker.
+
+    The wildcards are added to the *value*, not to the SQL text, so the bound
+    parameter stays a parameter.
+    """
+    pattern = f"%{query.strip().lower()}%"
+    stmt = (
+        select(App)
+        .where(
+            func.lower(App.package).like(pattern) | func.lower(App.name).like(pattern)
+        )
+        .order_by(App.name)
+        .limit(limit)
+    )
+    return list(db.execute(stmt).scalars().all())
+
+
+def list_apps(db: Session) -> list[App]:
+    return list(db.execute(select(App).order_by(App.name)).scalars().all())
+
+
+def load_threat_intel(db: Session) -> ThreatIntel:
+    """Assemble the reference data the detection engine screens against."""
+    allowlist = {
+        row.package: row.publisher
+        for row in db.execute(select(AllowlistPublisher)).scalars().all()
+    }
+    blocklist = {
+        row.signature: row.malware_family
+        for row in db.execute(select(BlocklistSignature)).scalars().all()
+    }
+    combos = [
+        (set(row.permissions), row.weight, row.reason)
+        for row in db.execute(select(DangerousCombo)).scalars().all()
+    ]
+
+    # Trusted signatures and allowlisted titles are derived from the apps whose
+    # package is allowlisted and whose publisher matches that entry.
+    apps = [
+        {
+            "package": a.package,
+            "publisher": a.publisher,
+            "signature": a.signature,
+            "name": a.name,
+        }
+        for a in list_apps(db)
+    ]
+    allowlist_titles = {
+        a["package"]: a["name"]
+        for a in apps
+        if allowlist.get(a["package"], "").strip().casefold()
+        == (a["publisher"] or "").strip().casefold()
+        and a["package"] in allowlist
+    }
+
+    return ThreatIntel(
+        allowlist=allowlist,
+        allowlist_titles=allowlist_titles,
+        blocklist=blocklist,
+        combos=combos,
+        trusted_signatures=build_trusted_signatures(apps, allowlist),
+    )
+
+
+def record_screening(
+    db: Session, package: str, verdict: str, band: str, score: int, reasons: list[dict]
+) -> None:
+    """Append to the audit trail. Never blocks the response on failure."""
+    db.add(
+        ScreeningLog(
+            package_queried=package,
+            verdict=verdict,
+            band=band,
+            score=score,
+            reasons=reasons,
+        )
+    )
+    db.commit()
+
+
+def count_apps(db: Session) -> int:
+    # Hand-written SQL kept parameter-free and constant; shown here to make the
+    # point that even ad-hoc statements go through text() rather than f-strings.
+    return db.execute(text("SELECT COUNT(*) FROM apps")).scalar_one()
