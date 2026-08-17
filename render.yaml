@@ -9,10 +9,12 @@ services:
     region: oregon
     buildCommand: pip install -r requirements.txt
 
-    # Migrations run here rather than at boot on the paid tiers, but the free
-    # tier has no release phase, so the app also runs `alembic upgrade head`
-    # during startup (RUN_MIGRATIONS_ON_STARTUP). Both paths are idempotent.
-    preDeployCommand: alembic upgrade head
+    # NOTE: no preDeployCommand here on purpose. Render's pre-deploy step
+    # requires a paid instance type, and declaring it on a free plan fails the
+    # blueprint. Migrations run at startup instead via
+    # RUN_MIGRATIONS_ON_STARTUP; `alembic upgrade head` is idempotent, so this
+    # is safe to repeat on every boot. On a paid plan, move it to a
+    # preDeployCommand and set RUN_MIGRATIONS_ON_STARTUP=false.
 
     # Render sets $PORT; binding to it is required or the deploy is marked failed.
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
