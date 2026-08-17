@@ -44,10 +44,16 @@ def seed_by_package() -> dict[str, dict]:
 
 @pytest.fixture(scope="session")
 def client():
-    """FastAPI test client against a seeded temporary SQLite database."""
+    """FastAPI test client against a migrated, seeded temporary SQLite database.
+
+    `raise_server_exceptions=False` so the client behaves like a real HTTP peer:
+    an unhandled error must come back as a 500 response, which is what the
+    error-handling tests assert. With the default, the exception propagates into
+    the test instead and the handler is never exercised.
+    """
     from fastapi.testclient import TestClient
 
     from app.main import app
 
-    with TestClient(app) as c:
+    with TestClient(app, raise_server_exceptions=False) as c:
         yield c

@@ -9,6 +9,7 @@
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
+from .cache import threat_intel_cache
 from .detection.engine import ThreatIntel
 from .detection.publisher import build_trusted_signatures
 from .models import (
@@ -53,8 +54,20 @@ def list_apps(db: Session) -> list[App]:
     return list(db.execute(select(App).order_by(App.name)).scalars().all())
 
 
+def get_threat_intel(db: Session) -> ThreatIntel:
+    """Cached accessor — use this from request handlers.
+
+    The reference data changes only when the seeder runs, which invalidates the
+    cache, so a request-path reload is pure waste.
+    """
+    return threat_intel_cache.get(lambda: load_threat_intel(db))
+
+
 def load_threat_intel(db: Session) -> ThreatIntel:
-    """Assemble the reference data the detection engine screens against."""
+    """Assemble the reference data the detection engine screens against.
+
+    Uncached: reads four tables. Call `get_threat_intel` from request paths.
+    """
     allowlist = {
         row.package: row.publisher
         for row in db.execute(select(AllowlistPublisher)).scalars().all()
@@ -63,10 +76,17 @@ def load_threat_intel(db: Session) -> ThreatIntel:
         row.signature: row.malware_family
         for row in db.execute(select(BlocklistSignature)).scalars().all()
     }
-    combos = [
-        (set(row.permissions), row.weight, row.reason)
-        for row in db.execute(select(DangerousCombo)).scalars().all()
-    ]
+    # Deduplicated by permission set: the combo table has no unique constraint
+    # (a JSON column cannot be indexed portably), so a concurrent seed can leave
+    # duplicate rules. Scoring a combo twice would double its weight, so the
+    # highest-weighted rule per permission set wins and the rest are dropped.
+    by_permissions: dict[frozenset[str], tuple[set[str], int, str]] = {}
+    for row in db.execute(select(DangerousCombo)).scalars().all():
+        key = frozenset(row.permissions)
+        current = by_permissions.get(key)
+        if current is None or row.weight > current[1]:
+            by_permissions[key] = (set(row.permissions), row.weight, row.reason)
+    combos = list(by_permissions.values())
 
     # Trusted signatures and allowlisted titles are derived from the apps whose
     # package is allowlisted and whose publisher matches that entry.

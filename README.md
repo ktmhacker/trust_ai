@@ -42,12 +42,32 @@ uvicorn app.main:app --reload
 # http://127.0.0.1:8000
 ```
 
-The schema is created and seeded at boot, so there is no migration step. Local
-runs default to SQLite; Render injects a Postgres `DATABASE_URL`.
+Local runs default to SQLite; Render injects a Postgres `DATABASE_URL`. The
+schema is migrated and seeded at boot (both idempotent), so there is no manual
+setup step.
 
 ```bash
-pytest -q          # 46 tests
+pytest -q          # 74 tests
 ```
+
+### Database migrations
+
+Alembic owns the schema. The application never creates tables itself, so the
+schema you get locally and the schema Render runs come from the same ordered
+set of migrations — a test asserts no `create_all` shortcut creeps back in.
+
+```bash
+alembic upgrade head              # apply
+alembic downgrade -1              # roll back one revision
+alembic revision --autogenerate -m "describe the change"
+```
+
+`DATABASE_URL` drives the target; no credentials live in `alembic.ini`. After
+changing `app/models.py`, generate a migration — `test_models_match_migrations_no_drift`
+fails the build if models and migrations diverge.
+
+On Render, migrations run in `preDeployCommand` **and** at startup
+(`RUN_MIGRATIONS_ON_STARTUP`), because the free tier has no release phase.
 
 ---
 
@@ -55,10 +75,15 @@ pytest -q          # 46 tests
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET`  | `/health` | Liveness probe → `{"status":"ok"}` |
+| `GET`  | `/health` | Liveness → `{"status":"ok"}`. Touches no dependencies. |
+| `GET`  | `/ready`  | Readiness: database connectivity + cache stats. 503 when degraded. |
 | `POST` | `/screen` | Screen one app → verdict + band + reasons |
 | `GET`  | `/apps`   | Seeded catalogue; `?q=` substring search |
 | `GET`  | `/`       | Frontend |
+
+`/health` deliberately does **not** check the database: a liveness probe that
+fails on a transient database blip makes the platform kill a process that would
+have recovered. Dependency checks belong in `/ready`.
 
 ```bash
 curl -X POST localhost:8000/screen \
@@ -215,7 +240,8 @@ Assets: the threat-intel reference data, the screening verdicts, and the audit l
 | **R**epudiation | A disputed verdict cannot be reconstructed. | `screening_log` records every decision with its full reason list; each reason carries its evidence and weight. | Implemented |
 | **I**nformation disclosure | Stack traces or DSN leaking through error responses. | FastAPI returns structured errors; `DATABASE_URL` comes from the environment and `.env` is gitignored. | Implemented |
 | **I**nformation disclosure | Credentials committed to git. | `.gitignore` excludes `.env`; only `.env.example` is committed. | Implemented |
-| **D**enial of service | Unbounded scans or oversized payloads. | Search results capped at 20; request fields length-bounded via Pydantic; detection is O(apps × allowlist) with no I/O. | Partial — no rate limiting |
+| **D**enial of service | Request flooding against a free-tier instance. | Per-client sliding-window rate limit (60/min), `/health` exempt. Per-process only — see Limitations. | Implemented |
+| **D**enial of service | Unbounded scans or oversized payloads. | Search results capped at 20; request fields length-bounded via Pydantic; threat intel cached so load does not scale with the catalogue. | Implemented |
 | **E**levation of privilege | Attacker gains write access to detection rules. | Rules are data, but reachable only through the database, which is not exposed publicly. | Partial — no DB-level RBAC |
 
 ### Attacker's-eye view of the detector
@@ -245,7 +271,9 @@ Mapped to the **OWASP Top 10 (2021)**:
   endpoints, so there is nothing to escalate to. Deferred, not solved: see
   Limitations.
 - **A02 Cryptographic Failures** — no secrets are stored or transmitted; Render
-  terminates TLS, so all traffic is HTTPS. `.env` is gitignored.
+  terminates TLS, so all traffic is HTTPS, and HSTS is sent in production.
+  `.env` is gitignored; the database URL comes from the environment and is
+  absent from `alembic.ini`.
 - **A03 Injection** — every database read goes through `app/repository.py` using
   bound parameters (`select(App).where(App.package == package)`). No f-string or
   `%`-formatted SQL exists in the codebase; the one hand-written statement uses
@@ -260,26 +288,59 @@ Mapped to the **OWASP Top 10 (2021)**:
   repudiation.
 - **A05 Security Misconfiguration** — config comes from the environment with
   non-secret defaults; `.env.example` documents the shape without carrying
-  values. The container runs as a non-root user.
+  values. The container runs as a non-root user. Security headers are applied to
+  every response, and a global exception handler returns a request ID instead of
+  a stack trace.
+- **A07 Identification and Authentication Failures** — out of scope (no
+  accounts), but rate limiting bounds automated abuse of the public endpoint.
 - **A06 Vulnerable Components** — dependencies are pinned in
   `requirements.txt` and `pip-audit` runs in CI on every push.
 - **A08 Software and Data Integrity Failures** — the domain problem itself:
   verifying that an app's claimed identity matches its signature and publisher.
 - **A09 Logging and Monitoring Failures** — `screening_log` persists every
-  verdict with its reasons; `/health` backs Render's health check.
+  verdict with its reasons; structured JSON logs carry a per-request ID;
+  `/health` and `/ready` back the platform's probes. An audit-write failure is
+  logged loudly rather than swallowed, but never costs the caller their verdict.
 - **A10 SSRF** — the app makes no outbound requests. Nothing to forge.
 
 Static analysis: **Bandit** runs in CI alongside `pip-audit`.
 
 ---
 
+## Operational design
+
+| Concern | Approach |
+|---|---|
+| **Schema** | Alembic migrations, reversible, drift-tested against the models. No `create_all`. |
+| **Caching** | Threat intel cached in-process with TTL + explicit invalidation on reseed. Cuts `/screen` from 6 database round-trips to 2. Double-checked locking so a cold cache under concurrency loads once, not once per thread. |
+| **Startup** | Migrate → seed → warm the cache, so the first real request does not pay for the load. On a cold-starting free instance that request is usually the demo. |
+| **Concurrent boot** | Seeding is idempotent and race-safe: each insert commits in its own savepoint and an `IntegrityError` is read as "another worker won", not as an error. |
+| **Rate limiting** | Per-client sliding window, in-process. `/health` exempt — throttling health checks makes the platform kill a healthy service. |
+| **Security headers** | Strict CSP (no `unsafe-inline`), `nosniff`, `DENY` framing, `no-referrer`, Permissions-Policy. HSTS in production only. |
+| **Logging** | Single-line JSON with a per-request ID echoed in `X-Request-ID`, correlating a user's bug report to the exact screening decision. |
+| **Errors** | A global handler returns the request ID and nothing else — no stack traces to the client (OWASP A05). |
+| **Connections** | Small pool with `pool_pre_ping` and a 300s recycle, sized for Render's free Postgres connection cap. |
+
 ## Limitations
 
-- Threat data is a **seeded stub** (see above).
-- **No authentication or rate limiting.** The API is read-only over public seed
-  data, so this is a deliberate scope decision, not an oversight — but the
-  service should not be treated as multi-tenant.
-- Signature values are placeholders, not real certificate digests.
+Stated plainly, because a screener that hides its limits is a liability.
+
+- Threat data is a **seeded stub** (see above), and signature values are
+  placeholders, not real certificate digests.
+- **Detection thresholds are not empirically validated.** The 0.85 similarity
+  cut, the weights and the band boundaries were chosen against 15 hand-written
+  seed apps. That set separates cleanly (spoofs ≥0.87, unrelated ≤0.57), but
+  that is a property of the seed data, not a measured false-positive rate over a
+  real corpus. **No precision/recall claim should be made from it.**
+- **No authentication.** The API is read-only over public seed data, so this is
+  a scope decision rather than an oversight — but the service is not
+  multi-tenant and should not be treated as such.
+- **Rate limiting is per-process.** With multiple replicas each enforces its own
+  quota. It bounds accidental abuse and scripted hammering, not a distributed
+  attack; a shared store (Redis) is the real answer.
+- **No Unicode confusable normalisation.** Single-character homoglyph
+  substitutions are caught incidentally (they are still edit-distance 1), but a
+  package substituting many confusables would drop below threshold.
 - Render's free Postgres instance expires after 30 days, and the free web service
   cold-starts after inactivity — the first request may take ~50s.
 
@@ -310,11 +371,17 @@ app/
     engine.py         # runs all four, sums, bands, explains
   models.py           # SQLAlchemy ORM
   repository.py       # all DB reads, parameterized
+  cache.py            # TTL cache for threat intel
   schemas.py          # Pydantic request/response
-  seed.py             # idempotent seed loader
+  seed.py             # idempotent, race-safe seed loader
+  middleware.py       # security headers, rate limiting
+  observability.py    # JSON logging, request IDs
+  db.py               # engine, session, migration runner
+  config.py           # environment-driven settings
   main.py             # FastAPI routes
+migrations/           # Alembic — owns the schema
 static/               # frontend: input, verdict band, reasons panel
-tests/                # 46 tests
+tests/                # 74 tests
 seed_apps.py          # the seeded threat data (STUB)
 ```
 

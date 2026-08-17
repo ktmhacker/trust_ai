@@ -8,6 +8,12 @@ services:
     plan: free
     region: oregon
     buildCommand: pip install -r requirements.txt
+
+    # Migrations run here rather than at boot on the paid tiers, but the free
+    # tier has no release phase, so the app also runs `alembic upgrade head`
+    # during startup (RUN_MIGRATIONS_ON_STARTUP). Both paths are idempotent.
+    preDeployCommand: alembic upgrade head
+
     # Render sets $PORT; binding to it is required or the deploy is marked failed.
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
@@ -20,6 +26,18 @@ services:
         value: production
       - key: PYTHON_VERSION
         value: "3.12.3"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: JSON_LOGS
+        value: "true"
+      - key: RUN_MIGRATIONS_ON_STARTUP
+        value: "true"
+      - key: SEED_ON_STARTUP
+        value: "true"
+      - key: RATE_LIMIT_REQUESTS
+        value: "60"
+      - key: INTEL_CACHE_TTL_SECONDS
+        value: "300"
 
 databases:
   - name: trustapp-db

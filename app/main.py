@@ -3,15 +3,26 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
 from . import repository
-from .db import get_db, init_db, SessionLocal
+from .cache import threat_intel_cache
+from .config import settings
+from .db import SessionLocal, check_connection, get_db, run_migrations
 from .detection.engine import screen as run_screening
-from .schemas import AppOut, HealthResponse, ScreenRequest, ScreenResponse
+from .middleware import RateLimitMiddleware, SecurityHeadersMiddleware
+from .observability import RequestContextMiddleware, configure_logging
+from .schemas import (
+    AppOut,
+    HealthResponse,
+    ReadinessResponse,
+    ScreenRequest,
+    ScreenResponse,
+)
 from .seed import seed_database
 
 logger = logging.getLogger("trustapp")
@@ -21,11 +32,24 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Render's free tier gives no shell and no persistent disk, so the schema
-    # and seed data are established at boot.
-    init_db()
+    configure_logging(settings.log_level, settings.json_logs)
+    threat_intel_cache.configure(settings.intel_cache_ttl_seconds)
+
+    # Render's free tier gives no shell and no release phase, so the schema and
+    # seed data are established at boot. Both are idempotent and safe to repeat.
+    if settings.run_migrations_on_startup:
+        run_migrations()
+
+    if settings.seed_on_startup:
+        with SessionLocal() as db:
+            seed_database(db)
+
+    # Warm the intel cache so the first real request is not the one that pays
+    # for it — on a cold-starting free instance that request is the demo.
     with SessionLocal() as db:
-        seed_database(db)
+        repository.get_threat_intel(db)
+
+    logger.info("startup complete", extra={"env": settings.app_env})
     yield
 
 
@@ -36,17 +60,69 @@ app = FastAPI(
         "signatures, high-risk permission patterns, and package-name spoofing. "
         "Threat data is a seeded stub, not a live feed."
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
+# Order matters: the outermost middleware runs first, so request IDs exist
+# before anything else can log, and rate-limit rejections still get headers.
+app.add_middleware(RateLimitMiddleware,
+                   limit=settings.rate_limit_requests,
+                   window_seconds=settings.rate_limit_window_seconds)
+app.add_middleware(SecurityHeadersMiddleware, hsts=settings.is_production)
+app.add_middleware(RequestContextMiddleware)
 
-@app.get("/health", response_model=HealthResponse)
+if settings.cors_origin_list:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Never leak a stack trace to the client (OWASP A05).
+
+    The detail goes to the log with the request ID; the caller gets that ID and
+    nothing else, so a bug report is still traceable.
+    """
+    request_id = getattr(request.state, "request_id", "-")
+    logger.exception("unhandled exception", extra={"path": request.url.path})
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error.", "request_id": request_id},
+        headers={"X-Request-ID": request_id},
+    )
+
+
+@app.get("/health", response_model=HealthResponse, tags=["ops"])
 def health() -> HealthResponse:
+    """Liveness: is the process up? Deliberately does not touch the database.
+
+    A health check that fails when the database blips causes the platform to
+    kill a process that would have recovered. Dependency checks live in /ready.
+    """
     return HealthResponse(status="ok")
 
 
-@app.post("/screen", response_model=ScreenResponse)
+@app.get("/ready", response_model=ReadinessResponse, tags=["ops"])
+def ready() -> JSONResponse:
+    """Readiness: can this instance actually serve traffic?"""
+    db_ok = check_connection()
+    payload = ReadinessResponse(
+        status="ready" if db_ok else "degraded",
+        database=db_ok,
+        cache=threat_intel_cache.stats(),
+    )
+    return JSONResponse(
+        status_code=200 if db_ok else 503,
+        content=payload.model_dump(),
+    )
+
+
+@app.post("/screen", response_model=ScreenResponse, tags=["screening"])
 def screen_app(payload: ScreenRequest, db: Session = Depends(get_db)) -> ScreenResponse:
     """Screen one app and return the verdict, band, and every reason that fired."""
     record = None
@@ -61,7 +137,7 @@ def screen_app(payload: ScreenRequest, db: Session = Depends(get_db)) -> ScreenR
             detail="App not found in the seeded catalogue.",
         )
 
-    intel = repository.load_threat_intel(db)
+    intel = repository.get_threat_intel(db)
     result = run_screening(
         {
             "name": record.name,
@@ -89,16 +165,24 @@ def screen_app(payload: ScreenRequest, db: Session = Depends(get_db)) -> ScreenR
             reasons=[r.as_dict() for r in result.reasons],
         )
     except Exception:
-        logger.exception("audit log write raised for package=%s", record.package)
+        logger.exception("audit log write raised", extra={"package": record.package})
         audited = False
 
     if not audited:
         logger.error(
-            "audit trail incomplete: package=%s verdict=%s was screened but not "
-            "recorded; verdict still returned to caller",
-            record.package,
-            result.verdict,
+            "audit trail incomplete: screened but not recorded",
+            extra={"package": record.package, "verdict": result.verdict},
         )
+
+    logger.info(
+        "screened",
+        extra={
+            "package": record.package,
+            "verdict": result.verdict,
+            "score": result.score,
+            "signals": [r.code for r in result.reasons],
+        },
+    )
 
     return ScreenResponse(
         app=AppOut.model_validate(record),
@@ -112,7 +196,7 @@ def screen_app(payload: ScreenRequest, db: Session = Depends(get_db)) -> ScreenR
     )
 
 
-@app.get("/apps", response_model=list[AppOut])
+@app.get("/apps", response_model=list[AppOut], tags=["screening"])
 def list_apps(
     q: str | None = Query(default=None, max_length=200),
     db: Session = Depends(get_db),
@@ -122,7 +206,7 @@ def list_apps(
     return [AppOut.model_validate(r) for r in records]
 
 
-@app.get("/")
+@app.get("/", include_in_schema=False)
 def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 

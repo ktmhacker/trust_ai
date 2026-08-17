@@ -50,3 +50,11 @@ class ScreenResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
+
+
+class ReadinessResponse(BaseModel):
+    """Dependency status. `/health` stays dependency-free; this one probes."""
+
+    status: Literal["ready", "degraded"]
+    database: bool
+    cache: dict[str, Any]
