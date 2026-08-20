@@ -104,20 +104,25 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         limit: int = 60,
         window_seconds: float = 60.0,
         exempt_paths: frozenset[str] = frozenset({"/health"}),
+        trust_proxy: bool = False,
     ) -> None:
         super().__init__(app)
         self.limiter = SlidingWindowRateLimiter(limit, window_seconds)
         self.exempt_paths = exempt_paths
+        self.trust_proxy = trust_proxy
 
-    @staticmethod
-    def _client_key(request: Request) -> str:
-        # Render terminates TLS and forwards the real client in
-        # X-Forwarded-For. Take the first entry (the original client); later
-        # entries are proxies. Spoofable in general, which is why this limiter
-        # is a courtesy control rather than a security boundary.
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        if forwarded:
-            return forwarded.split(",")[0].strip()[:64]
+    def _client_key(self, request: Request) -> str:
+        # X-Forwarded-For is entirely client-controlled unless a proxy we
+        # control rewrites it, so it is ignored by default: trusting it without
+        # a proxy in front lets a caller mint a new quota per request and turns
+        # the limiter off. When a proxy IS in front, the LAST hop is the address
+        # that proxy observed and appended — the only part the client cannot
+        # forge — so that is what we key on. Never the first entry.
+        if self.trust_proxy:
+            forwarded = request.headers.get("X-Forwarded-For", "")
+            hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+            if hops:
+                return hops[-1][:64]
         return request.client.host if request.client else "unknown"
 
     async def dispatch(self, request: Request, call_next):

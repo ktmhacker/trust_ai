@@ -17,6 +17,12 @@ class Settings(BaseSettings):
     rate_limit_requests: int = 60
     rate_limit_window_seconds: float = 60.0
 
+    # Honour X-Forwarded-For when identifying the client. Only safe when a
+    # reverse proxy we control actually sets it — otherwise a caller forges the
+    # header, gets a fresh quota per request, and the limiter does nothing.
+    # Render terminates TLS in front of us, so it is enabled there via env.
+    trust_proxy: bool = False
+
     # Threat-intel cache lifetime. The data changes only on redeploy, which
     # invalidates the cache explicitly; this is the safety net.
     intel_cache_ttl_seconds: float = 300.0

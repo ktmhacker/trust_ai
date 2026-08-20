@@ -19,8 +19,7 @@
     <section class="panel">
       <label for="app-input">App package or name</label>
       <div class="row">
-        <input id="app-input" list="app-list" autocomplete="off"
-               placeholder="com.hdfcc.bank">
+        <input id="app-input" list="app-list" placeholder="com.hdfcc.bank">
         <datalist id="app-list"></datalist>
         <button id="screen-btn">Screen</button>
       </div>
@@ -30,6 +29,37 @@
         <button class="link" data-pkg="com.whatsapp">com.whatsapp</button> ·
         <button class="link" data-pkg="com.battery.saverpro">com.battery.saverpro</button>
       </p>
+
+      <details id="custom">
+        <summary>Screen an app that is not in the catalogue</summary>
+        <p class="hint">
+          The catalogue is seeded stub data. Enter an app's own metadata and it
+          is screened directly — nothing here is verified, so the verdict is
+          only as good as what you type.
+        </p>
+        <div class="grid">
+          <label for="c-package">Package</label>
+          <input id="c-package" placeholder="com.example.app">
+          <label for="c-name">Display name</label>
+          <input id="c-name" placeholder="Example App">
+          <label for="c-publisher">Publisher</label>
+          <input id="c-publisher" placeholder="Example Ltd">
+          <label for="c-signature">Signature</label>
+          <input id="c-signature" placeholder="cert hash">
+          <label for="c-source">Source</label>
+          <input id="c-source" list="source-list" placeholder="play_store">
+          <datalist id="source-list">
+            <option value="play_store"></option>
+            <option value="app_store"></option>
+            <option value="third_party_store"></option>
+            <option value="sideload"></option>
+            <option value="unknown"></option>
+          </datalist>
+          <label for="c-permissions">Permissions</label>
+          <input id="c-permissions" placeholder="READ_SMS, READ_CONTACTS, INTERNET">
+        </div>
+        <button id="custom-btn">Screen this metadata</button>
+      </details>
     </section>
 
     <section id="result" class="hidden">
@@ -38,6 +68,7 @@
         <div class="band-meta">
           risk score <strong id="score"></strong>/100 ·
           <span id="app-package"></span>
+          <span id="meta-source-tag"></span>
         </div>
       </div>
 
@@ -54,6 +85,7 @@
 
       <div class="panel">
         <h2>Why — signals that fired</h2>
+        <p id="score-note" class="hidden muted"></p>
         <p id="no-reasons" class="hidden muted">
           No risk signals fired. Nothing to report.
         </p>

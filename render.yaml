@@ -38,6 +38,11 @@ services:
         value: "true"
       - key: RATE_LIMIT_REQUESTS
         value: "60"
+      # Render terminates TLS and sets X-Forwarded-For in front of us, so the
+      # rate limiter may key on the forwarded client. Off by default because
+      # trusting that header without a proxy in front disables the limiter.
+      - key: TRUST_PROXY
+        value: "true"
       - key: INTEL_CACHE_TTL_SECONDS
         value: "300"
 

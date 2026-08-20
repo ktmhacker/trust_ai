@@ -47,7 +47,7 @@ schema is migrated and seeded at boot (both idempotent), so there is no manual
 setup step.
 
 ```bash
-pytest -q          # 74 tests
+pytest -q          # 105 tests
 ```
 
 ### Database migrations
@@ -77,9 +77,27 @@ On Render, migrations run in `preDeployCommand` **and** at startup
 |---|---|---|
 | `GET`  | `/health` | Liveness → `{"status":"ok"}`. Touches no dependencies. |
 | `GET`  | `/ready`  | Readiness: database connectivity + cache stats. 503 when degraded. |
-| `POST` | `/screen` | Screen one app → verdict + band + reasons |
-| `GET`  | `/apps`   | Seeded catalogue; `?q=` substring search |
+| `POST` | `/screen` | Screen one app → verdict + band + raw_score + reasons. Two modes, see below. |
+| `GET`  | `/apps`   | Seeded catalogue; `?q=` substring search. Capped at 20 results. |
 | `GET`  | `/`       | Frontend |
+
+#### Two screening modes
+
+`POST /screen` decides which mode it is in by whether any metadata field is
+present at all:
+
+- **catalogue** — only `package` and/or `name`. The app is looked up in the
+  seeded catalogue and its stored metadata is screened. Both fields may be sent
+  together; the package is tried first and the display name is the fallback.
+- **submitted** — any of `publisher`, `signature`, `permissions`, `source` is
+  supplied. Those values are screened directly with no catalogue lookup, which
+  is how an app outside the seed data gets screened at all. **Nothing is
+  verified.** The response says so via `metadata_source: "submitted"`, the UI
+  labels the verdict *unverified metadata*, and the audit row records it, so a
+  caller-supplied screening can never be mistaken for a real one after the fact.
+
+`null` and `""` are not the same here: an absent field selects catalogue mode,
+an empty one is a deliberate statement that the app has no publisher/signature.
 
 `/health` deliberately does **not** check the database: a liveness probe that
 fails on a transient database blip makes the platform kill a process that would
@@ -130,17 +148,38 @@ no training set, no inference, and no unexplainable verdict.
 | Code | Signal | Weight | Fires when |
 |---|---|---|---|
 | `MALWARE_SIGNATURE` | reputation | **100** | Signing certificate is on the malware blocklist. Decisive on its own. |
-| `LOOKALIKE_PACKAGE` | spoof | 40 | Package is ≥0.85 similar to an allowlisted package, and the publisher/signature does not back the resemblance. |
-| `PUBLISHER_SIGNATURE_MISMATCH` | spoof | 25 | The app it resembles has a different publisher, or a signature not trusted for that publisher. |
+| `PACKAGE_IDENTITY_MISMATCH` | spoof | 40 | Package **is** an allowlisted identifier, but the app does not carry that owner's publisher or an enrolled signature. A repackaged build of a real app looks exactly like this. |
+| `LOOKALIKE_PACKAGE` | spoof | 40 / **10** | Package is ≥0.85 similar to an allowlisted package, and the publisher/signature does not back the resemblance. Scored **10** when the app names the *same* publisher and only its certificate is unenrolled — see *Ambiguous identity* below. |
+| `PUBLISHER_SIGNATURE_MISMATCH` | spoof | 25 / **15** | The app it resembles has a different publisher, or a signature not trusted for that publisher. Reduced to **15** in the same ambiguous case. |
 | `LOOKALIKE_TITLE` | spoof | 20 | Display name is ≥0.90 similar to an allowlisted app under a different package. |
 | `DANGEROUS_PERMISSION_COMBO` | permissions | 30–45 | Every permission in a seeded attack-pattern combination is requested. |
 | `DANGEROUS_PERMISSION` | permissions | 3–8 each | Individually sensitive permissions, summed. |
 | `UNKNOWN_PUBLISHER` | publisher | 15 | Publisher is not on the known-good allowlist. |
-| `UNTRUSTED_SOURCE` | publisher | 12 | Sideloaded or third-party store rather than a first-party store. |
-| `UNTRUSTED_SIGNATURE` | publisher | 5 | Signing certificate is not a known-good signature. |
+| `UNTRUSTED_SOURCE` | publisher | 12 | Distribution channel is not one of the first-party stores (`play_store`, `app_store`). Expressed as a *trusted* set, so an unrecognised channel is untrusted by construction rather than falling through a list of known-bad values. |
+| `UNTRUSTED_SIGNATURE` | publisher | 5 | Signing certificate is not known-good **for the publisher the app claims**. A certificate is trusted for an identity, not in the abstract. |
 | `VERDICT_CAPPED` | engine | 0 | Explains a withheld Malicious verdict (see below). |
 
 **Bands:** Safe `0–29` · Suspicious `30–59` · Malicious `60–100`.
+
+#### Ambiguous identity, and absent identity
+
+Two cases are deliberately scored below their face value, because scoring them
+fully would convict software that has done nothing wrong.
+
+**Same publisher, unenrolled certificate.** An app that resembles an allowlisted
+package *and names that same publisher*, differing only by a signing certificate
+we have not seen, is as likely to be a vendor's second app or a key rotation as
+an attack. It scores `10 + 15 = 25` (Safe-to-Suspicious) instead of `40 + 25 =
+65` (Malicious). This reduction does **not** apply to
+`PACKAGE_IDENTITY_MISMATCH`: nobody but the owner may ship the owner's package
+identifier, so that case keeps its full weight.
+
+**Absent metadata.** A field that was never supplied is *unknown*, not
+*conflicting*. Screening an app without a publisher cannot establish a publisher
+mismatch against it, so the spoof signals require the field to have actually
+been provided before it can count against the app. What remains — `UNKNOWN_PUBLISHER`,
+`UNTRUSTED_SIGNATURE`, `UNTRUSTED_SOURCE`, totalling 32 — is the honest "this
+could not be verified" answer, and lands in Suspicious rather than Malicious.
 
 ### Permission combinations
 
@@ -315,10 +354,11 @@ Static analysis: **Bandit** runs in CI alongside `pip-audit`.
 | **Caching** | Threat intel cached in-process with TTL + explicit invalidation on reseed. Cuts `/screen` from 6 database round-trips to 2. Double-checked locking so a cold cache under concurrency loads once, not once per thread. |
 | **Startup** | Migrate → seed → warm the cache, so the first real request does not pay for the load. On a cold-starting free instance that request is usually the demo. |
 | **Concurrent boot** | Seeding is idempotent and race-safe: each insert commits in its own savepoint and an `IntegrityError` is read as "another worker won", not as an error. |
-| **Rate limiting** | Per-client sliding window, in-process. `/health` exempt — throttling health checks makes the platform kill a healthy service. |
+| **Rate limiting** | Per-client sliding window, in-process. `/health` exempt — throttling health checks makes the platform kill a healthy service. `X-Forwarded-For` is honoured only when `TRUST_PROXY=true` (set on Render, off by default): with no proxy in front, trusting a client-controlled header lets a caller mint a fresh quota per request and disables the limiter. Behind a proxy it is the *last* hop that is read, since that is the one the proxy itself appended. |
 | **Security headers** | Strict CSP (no `unsafe-inline`), `nosniff`, `DENY` framing, `no-referrer`, Permissions-Policy. HSTS in production only. |
 | **Logging** | Single-line JSON with a per-request ID echoed in `X-Request-ID`, correlating a user's bug report to the exact screening decision. |
-| **Errors** | A global handler returns the request ID and nothing else — no stack traces to the client (OWASP A05). |
+| **Errors** | A global handler returns the request ID and nothing else — no stack traces to the client (OWASP A05). The security headers are re-applied there too: FastAPI serves that handler outside the middleware stack, so a 500 would otherwise be the one response shipped without a CSP. |
+| **Audit trail** | Every screening writes `verdict`, `band`, `score`, `raw_score`, `metadata_source`, `request_id`, timestamp and the full reason list with weights and evidence — enough to recompute the decision without re-running the engine. A failed audit write is logged and never costs the caller their verdict. |
 | **Connections** | Small pool with `pool_pre_ping` and a 300s recycle, sized for Render's free Postgres connection cap. |
 
 ## Limitations
@@ -381,7 +421,7 @@ app/
   main.py             # FastAPI routes
 migrations/           # Alembic — owns the schema
 static/               # frontend: input, verdict band, reasons panel
-tests/                # 74 tests
+tests/                # 105 tests
 seed_apps.py          # the seeded threat data (STUB)
 ```
 

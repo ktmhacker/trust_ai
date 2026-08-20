@@ -9,7 +9,7 @@ from .scoring import (
     UNKNOWN_PUBLISHER,
     UNTRUSTED_SIGNATURE,
     UNTRUSTED_SOURCE,
-    UNTRUSTED_SOURCES,
+    TRUSTED_SOURCES,
     WEIGHT_UNKNOWN_PUBLISHER,
     WEIGHT_UNTRUSTED_SIGNATURE,
     WEIGHT_UNTRUSTED_SOURCE,
@@ -67,31 +67,48 @@ def evaluate(
             )
         )
 
-    all_trusted = {sig for sigs in trusted_signatures.values() for sig in sigs}
-    if signature not in all_trusted:
+    # Trust is a relation between a certificate and a publisher, not a property
+    # of the certificate alone. Flattening every publisher's certificates into
+    # one set would accept an app that presents WhatsApp's certificate while
+    # claiming to be a bank — the exact confusion this signal exists to catch.
+    claimed = (publisher or "").strip().casefold()
+    trusted_for_claim: set[str] = set()
+    for known_publisher, sigs in trusted_signatures.items():
+        if known_publisher.strip().casefold() == claimed:
+            trusted_for_claim = sigs
+            break
+
+    if signature not in trusted_for_claim:
         signals.append(
             Signal(
                 signal=SIGNAL_NAME,
                 code=UNTRUSTED_SIGNATURE,
                 detail=(
                     f"Signing certificate '{signature}' is not a known-good "
-                    f"signature."
+                    f"signature for '{publisher or 'unknown'}'."
                 ),
-                evidence={"signature": signature, "trusted": False},
+                evidence={
+                    "signature": signature,
+                    "claimed_publisher": publisher,
+                    "trusted": False,
+                },
                 weight=WEIGHT_UNTRUSTED_SIGNATURE,
             )
         )
 
-    if (source or "unknown").strip().lower() in UNTRUSTED_SOURCES:
+    if (source or "unknown").strip().lower() not in TRUSTED_SOURCES:
         signals.append(
             Signal(
                 signal=SIGNAL_NAME,
                 code=UNTRUSTED_SOURCE,
                 detail=(
-                    f"Distributed via '{source}' rather than a first-party "
-                    f"app store."
+                    f"Distributed via '{source or 'unknown'}' rather than a "
+                    f"first-party app store."
                 ),
-                evidence={"source": source},
+                evidence={
+                    "source": source,
+                    "trusted_sources": sorted(TRUSTED_SOURCES),
+                },
                 weight=WEIGHT_UNTRUSTED_SOURCE,
             )
         )

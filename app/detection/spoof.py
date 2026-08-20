@@ -14,11 +14,15 @@ from difflib import SequenceMatcher
 
 from .scoring import (
     LOOKALIKE_PACKAGE,
+    PACKAGE_IDENTITY_MISMATCH,
     LOOKALIKE_TITLE,
     PUBLISHER_SIGNATURE_MISMATCH,
     WEIGHT_LOOKALIKE_PACKAGE,
+    WEIGHT_LOOKALIKE_PACKAGE_SAME_PUBLISHER,
+    WEIGHT_PACKAGE_IDENTITY_MISMATCH,
     WEIGHT_LOOKALIKE_TITLE,
     WEIGHT_PUBLISHER_SIGNATURE_MISMATCH,
+    WEIGHT_PUBLISHER_SIGNATURE_MISMATCH_SAME_PUBLISHER,
     Signal,
 )
 
@@ -138,6 +142,31 @@ def find_impersonated(
     return package_match, title_match
 
 
+def _identity_clause(
+    publisher_mismatch: bool,
+    observed_publisher: str,
+    expected_publisher: str,
+    signature: str,
+) -> str:
+    """The half of the finding that actually failed, in words.
+
+    Written conditionally because the signal fires on EITHER a publisher
+    mismatch or an unenrolled certificate. Asserting a publisher mismatch that
+    did not happen would be a false statement in the one panel whose whole job
+    is to justify the verdict.
+    """
+    if publisher_mismatch:
+        return (
+            f"but is published by '{observed_publisher or 'unknown'}' rather "
+            f"than {expected_publisher}"
+        )
+    return (
+        f"and names {expected_publisher} as its publisher, but is signed with "
+        f"certificate '{signature}', which is not enrolled for "
+        f"{expected_publisher}"
+    )
+
+
 def evaluate(
     package: str,
     name: str,
@@ -150,18 +179,33 @@ def evaluate(
     """Run the spoof detector. Returns the reasons that fired."""
     signals: list[Signal] = []
 
-    # Guard: an app whose package is allowlisted AND whose publisher matches is
-    # the genuine article. Never accuse a real app of imitating itself.
+    # An app whose package is allowlisted is the genuine article only when BOTH
+    # halves of its identity hold: the publisher matches the allowlist entry AND
+    # the signing certificate is one enrolled for that publisher. Checking the
+    # publisher alone would wave through a repackaged build of a real app — same
+    # package, same publisher string, attacker's signing key — which is the most
+    # common tampering route there is.
+    # Absent identity is not the same as conflicting identity. A caller who
+    # supplies no publisher has told us nothing, and "nothing" must not be
+    # scored as evidence of impersonation — that convicts every genuine app
+    # screened without full metadata. Every test below therefore requires the
+    # field to have actually been supplied before it can count against the app.
+    publisher_supplied = bool((publisher or "").strip())
+    signature_supplied = bool((signature or "").strip())
+
     real_publisher = allowlist.get(package)
-    if real_publisher is not None and _publishers_match(publisher, real_publisher):
-        return signals
+    if real_publisher is not None:
+        publisher_ok = _publishers_match(publisher, real_publisher)
+        signature_ok = signature in trusted_signatures.get(real_publisher, set())
+        if publisher_ok and signature_ok:
+            return signals
 
     package_match, title_match = find_impersonated(
         package, name, allowlist, allowlist_titles
     )
 
-    # A package that IS allowlisted but arrives under the wrong publisher is
-    # impersonation of the most direct kind: it claims the real identity.
+    # A package that IS allowlisted but fails either half of the identity check
+    # is impersonation of the most direct kind: it claims the real identifier.
     if real_publisher is not None:
         package_match = SimilarityMatch(package, real_publisher, 1.0, "exact_package")
 
@@ -169,29 +213,62 @@ def evaluate(
     if impersonated is None:
         return signals
 
-    # Half (b): does the identity back up the resemblance?
-    publisher_mismatch = not _publishers_match(publisher, impersonated.publisher)
-    signature_untrusted = signature not in trusted_signatures.get(
+    # Half (b): does the identity back up the resemblance? Only a *supplied*
+    # field can contradict it — see the note above the guard.
+    publisher_mismatch = publisher_supplied and not _publishers_match(
+        publisher, impersonated.publisher
+    )
+    signature_untrusted = signature_supplied and signature not in trusted_signatures.get(
         impersonated.publisher, set()
     )
 
     if not (publisher_mismatch or signature_untrusted):
-        # Similar, but genuinely from that publisher with a trusted signature.
+        # Either genuinely from that publisher with a trusted signature, or we
+        # simply were not given enough identity to say. Both are "no finding" —
+        # the weaker publisher/source/signature signals still apply, and they
+        # are what express "this could not be verified".
         return signals
 
+    # The ambiguous case: same publisher, merely an unenrolled certificate, and
+    # the app is not claiming the allowlisted package itself. That is a key
+    # rotation or a second app as often as it is an attack, so it is scored down
+    # to "worth a look" rather than "convicted".
+    weak_evidence = (
+        not publisher_mismatch and impersonated.method != "exact_package"
+    )
+
+    clause = _identity_clause(
+        publisher_mismatch, publisher, impersonated.publisher, signature
+    )
+
     if package_match is not None:
+        identity_claim = package_match.method == "exact_package"
+        if identity_claim:
+            detail = (
+                f"Package '{package}' is the registered identifier of "
+                f"{package_match.publisher}'s app, {clause}."
+            )
+        else:
+            detail = (
+                f"Package '{package}' closely resembles the known app "
+                f"'{package_match.package}' "
+                f"({package_match.similarity:.0%} similar by "
+                f"{package_match.method.replace('_', ' ')}), {clause}."
+            )
         signals.append(
             Signal(
                 signal=SIGNAL_NAME,
-                code=LOOKALIKE_PACKAGE,
-                detail=(
-                    f"Package '{package}' closely resembles the known app "
-                    f"'{package_match.package}' "
-                    f"({package_match.similarity:.0%} similar by "
-                    f"{package_match.method.replace('_', ' ')}) "
-                    f"but is not published by {package_match.publisher}."
+                code=(
+                    PACKAGE_IDENTITY_MISMATCH if identity_claim else LOOKALIKE_PACKAGE
                 ),
-                weight=WEIGHT_LOOKALIKE_PACKAGE,
+                detail=detail,
+                weight=(
+                    WEIGHT_PACKAGE_IDENTITY_MISMATCH
+                    if identity_claim
+                    else WEIGHT_LOOKALIKE_PACKAGE_SAME_PUBLISHER
+                    if weak_evidence
+                    else WEIGHT_LOOKALIKE_PACKAGE
+                ),
                 evidence={
                     "impersonates": package_match.package,
                     "similarity": package_match.similarity,
@@ -199,6 +276,8 @@ def evaluate(
                     "threshold": PACKAGE_SIMILARITY_THRESHOLD,
                     "legitimate_publisher": package_match.publisher,
                     "observed_publisher": publisher,
+                    "publisher_mismatch": publisher_mismatch,
+                    "signature_untrusted": signature_untrusted,
                 },
             )
         )
@@ -224,35 +303,39 @@ def evaluate(
             )
         )
 
-    if publisher_mismatch or signature_untrusted:
-        parts = []
-        if publisher_mismatch:
-            parts.append(
-                f"publisher is '{publisher}', expected "
-                f"'{impersonated.publisher}'"
-            )
-        if signature_untrusted:
-            parts.append(f"signing certificate '{signature}' is not trusted for "
-                         f"{impersonated.publisher}")
-        signals.append(
-            Signal(
-                signal=SIGNAL_NAME,
-                code=PUBLISHER_SIGNATURE_MISMATCH,
-                detail=(
-                    f"Identity does not match the app it resembles: "
-                    f"{'; '.join(parts)}."
-                ),
-                weight=WEIGHT_PUBLISHER_SIGNATURE_MISMATCH,
-                evidence={
-                    "impersonates": impersonated.package,
-                    "expected_publisher": impersonated.publisher,
-                    "observed_publisher": publisher,
-                    "observed_signature": signature,
-                    "publisher_mismatch": publisher_mismatch,
-                    "signature_untrusted": signature_untrusted,
-                },
-            )
+    parts = []
+    if publisher_mismatch:
+        parts.append(
+            f"publisher is '{publisher}', expected '{impersonated.publisher}'"
         )
+    if signature_untrusted:
+        parts.append(
+            f"signing certificate '{signature}' is not trusted for "
+            f"{impersonated.publisher}"
+        )
+    signals.append(
+        Signal(
+            signal=SIGNAL_NAME,
+            code=PUBLISHER_SIGNATURE_MISMATCH,
+            detail=(
+                f"Identity does not match the app it resembles: "
+                f"{'; '.join(parts)}."
+            ),
+            weight=(
+                WEIGHT_PUBLISHER_SIGNATURE_MISMATCH_SAME_PUBLISHER
+                if weak_evidence
+                else WEIGHT_PUBLISHER_SIGNATURE_MISMATCH
+            ),
+            evidence={
+                "impersonates": impersonated.package,
+                "expected_publisher": impersonated.publisher,
+                "observed_publisher": publisher,
+                "observed_signature": signature,
+                "publisher_mismatch": publisher_mismatch,
+                "signature_untrusted": signature_untrusted,
+            },
+        )
+    )
 
     return signals
 

@@ -14,6 +14,7 @@ MALWARE_SIGNATURE = "MALWARE_SIGNATURE"
 LOOKALIKE_PACKAGE = "LOOKALIKE_PACKAGE"
 LOOKALIKE_TITLE = "LOOKALIKE_TITLE"
 PUBLISHER_SIGNATURE_MISMATCH = "PUBLISHER_SIGNATURE_MISMATCH"
+PACKAGE_IDENTITY_MISMATCH = "PACKAGE_IDENTITY_MISMATCH"
 UNKNOWN_PUBLISHER = "UNKNOWN_PUBLISHER"
 UNTRUSTED_SIGNATURE = "UNTRUSTED_SIGNATURE"
 DANGEROUS_PERMISSION_COMBO = "DANGEROUS_PERMISSION_COMBO"
@@ -25,11 +26,25 @@ VERDICT_CAPPED = "VERDICT_CAPPED"
 
 WEIGHT_MALWARE_SIGNATURE = 100      # blocklist hit alone forces Malicious
 WEIGHT_LOOKALIKE_PACKAGE = 40
+# An app claiming an allowlisted package outright, without that package owner's
+# identity. Scored the same as a lookalike, but reported under its own code
+# because it is not a resemblance — it is a direct claim on someone else's
+# registered identifier.
+WEIGHT_PACKAGE_IDENTITY_MISMATCH = 40
 WEIGHT_LOOKALIKE_TITLE = 20
 WEIGHT_PUBLISHER_SIGNATURE_MISMATCH = 25
 WEIGHT_UNKNOWN_PUBLISHER = 15
 WEIGHT_UNTRUSTED_SIGNATURE = 5
 WEIGHT_UNTRUSTED_SOURCE = 12
+
+# Reduced weights for the ambiguous case: the app resembles an allowlisted one
+# AND names that same publisher, so the only anomaly is a signing certificate we
+# have not enrolled. A vendor shipping a second app, or rotating a signing key,
+# looks exactly like this from the outside — so it is a finding worth showing,
+# but it must not convict on its own. It does not apply when the app claims the
+# allowlisted package *itself*: nobody but the owner may ship that identifier.
+WEIGHT_LOOKALIKE_PACKAGE_SAME_PUBLISHER = 10
+WEIGHT_PUBLISHER_SIGNATURE_MISMATCH_SAME_PUBLISHER = 15
 
 # Individual dangerous permissions. Deliberately small: one permission is a
 # capability, not an accusation. The combinations in seed_apps.py carry the
@@ -49,8 +64,15 @@ INDIVIDUAL_PERMISSION_WEIGHTS = {
     "READ_CALL_LOG": 6,
 }
 
-# Distribution channels that are not a first-party store.
-UNTRUSTED_SOURCES = {"sideload", "third_party_store", "unknown"}
+# Distribution channels we consider first-party. Everything else — including a
+# channel we have never heard of — is untrusted.
+#
+# Expressed as a trusted set rather than an untrusted one on purpose. A denylist
+# fails open: an app declaring source "banana", or "side load" with a stray
+# space, would sail past a list of known-bad values and quietly lose 12 points
+# of risk. Naming what is trusted means an unrecognised channel is untrusted by
+# construction, which is the safe direction to be wrong in.
+TRUSTED_SOURCES = {"play_store", "app_store"}
 
 # --- Bands ------------------------------------------------------------------
 

@@ -14,7 +14,11 @@ from .cache import threat_intel_cache
 from .config import settings
 from .db import SessionLocal, check_connection, get_db, run_migrations
 from .detection.engine import screen as run_screening
-from .middleware import RateLimitMiddleware, SecurityHeadersMiddleware
+from .middleware import (
+    SECURITY_HEADERS,
+    RateLimitMiddleware,
+    SecurityHeadersMiddleware,
+)
 from .observability import RequestContextMiddleware, configure_logging
 from .schemas import (
     AppOut,
@@ -68,7 +72,8 @@ app = FastAPI(
 # before anything else can log, and rate-limit rejections still get headers.
 app.add_middleware(RateLimitMiddleware,
                    limit=settings.rate_limit_requests,
-                   window_seconds=settings.rate_limit_window_seconds)
+                   window_seconds=settings.rate_limit_window_seconds,
+                   trust_proxy=settings.trust_proxy)
 app.add_middleware(SecurityHeadersMiddleware, hsts=settings.is_production)
 app.add_middleware(RequestContextMiddleware)
 
@@ -90,10 +95,16 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     """
     request_id = getattr(request.state, "request_id", "-")
     logger.exception("unhandled exception", extra={"path": request.url.path})
+
+    # The security headers are set here as well as in the middleware. FastAPI
+    # serves this handler from ServerErrorMiddleware, which sits OUTSIDE every
+    # middleware we add — so SecurityHeadersMiddleware never runs for an
+    # unhandled exception, and a 500 would otherwise be the one response that
+    # ships without a CSP.
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal server error.", "request_id": request_id},
-        headers={"X-Request-ID": request_id},
+        headers={**SECURITY_HEADERS, "X-Request-ID": request_id},
     )
 
 
@@ -123,32 +134,65 @@ def ready() -> JSONResponse:
 
 
 @app.post("/screen", response_model=ScreenResponse, tags=["screening"])
-def screen_app(payload: ScreenRequest, db: Session = Depends(get_db)) -> ScreenResponse:
-    """Screen one app and return the verdict, band, and every reason that fired."""
-    record = None
-    if payload.package and payload.package.strip():
-        record = repository.get_app_by_package(db, payload.package.strip())
-    if record is None and payload.name and payload.name.strip():
-        record = repository.get_app_by_name(db, payload.name.strip())
+def screen_app(
+    payload: ScreenRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> ScreenResponse:
+    """Screen one app and return the verdict, band, and every reason that fired.
 
-    if record is None:
-        raise HTTPException(
-            status_code=404,
-            detail="App not found in the seeded catalogue.",
-        )
+    Accepts either a catalogued app (by package or display name) or an app's
+    metadata submitted directly, so a user is not limited to the seeded set.
+    """
+    if payload.is_submitted_metadata:
+        # Screen exactly what was submitted. Nothing here is verified — the
+        # response says so via metadata_source — but the detection engine takes
+        # plain metadata and never needed the catalogue in the first place.
+        candidate = {
+            "name": (payload.name or "").strip(),
+            "package": (payload.package or "").strip(),
+            "publisher": (payload.publisher or "").strip(),
+            "signature": (payload.signature or "").strip(),
+            "permissions": payload.permissions or [],
+            "source": (payload.source or "unknown").strip() or "unknown",
+        }
+        metadata_source = "submitted"
+    else:
+        record = None
+        if payload.package and payload.package.strip():
+            record = repository.get_app_by_package(db, payload.package.strip())
+        if record is None and payload.name and payload.name.strip():
+            record = repository.get_app_by_name(db, payload.name.strip())
 
-    intel = repository.get_threat_intel(db)
-    result = run_screening(
-        {
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    "App not found in the seeded catalogue. Supply the app's "
+                    "publisher, signature, permissions and source to screen it "
+                    "directly."
+                ),
+            )
+
+        candidate = {
             "name": record.name,
             "package": record.package,
             "publisher": record.publisher,
             "signature": record.signature,
             "permissions": record.permissions,
             "source": record.source,
-        },
-        intel,
-    )
+        }
+        metadata_source = "catalogue"
+
+    intel = repository.get_threat_intel(db)
+    result = run_screening(candidate, intel)
+
+    # Snapshot the app into the response model BEFORE the audit write. A failed
+    # write rolls the session back, which expires the ORM instance; reading it
+    # afterwards would re-query a database that is, by hypothesis, unwell — and
+    # turn a computed verdict into a 500, which is exactly what the audit
+    # policy below exists to prevent.
+    app_out = AppOut(**candidate)
 
     # The verdict is already computed and correct. Losing it because an audit
     # row would not commit trades a working answer for a 500, so the audit
@@ -158,26 +202,32 @@ def screen_app(payload: ScreenRequest, db: Session = Depends(get_db)) -> ScreenR
     try:
         audited = repository.record_screening(
             db,
-            package=record.package,
+            package=candidate["package"] or candidate["name"],
             verdict=result.verdict,
             band=result.band,
             score=result.score,
+            raw_score=result.raw_score,
+            metadata_source=metadata_source,
+            request_id=getattr(request.state, "request_id", "-"),
             reasons=[r.as_dict() for r in result.reasons],
         )
     except Exception:
-        logger.exception("audit log write raised", extra={"package": record.package})
+        logger.exception(
+            "audit log write raised", extra={"package": candidate["package"]}
+        )
         audited = False
 
     if not audited:
         logger.error(
             "audit trail incomplete: screened but not recorded",
-            extra={"package": record.package, "verdict": result.verdict},
+            extra={"package": candidate["package"], "verdict": result.verdict},
         )
 
     logger.info(
         "screened",
         extra={
-            "package": record.package,
+            "package": candidate["package"],
+            "metadata_source": metadata_source,
             "verdict": result.verdict,
             "score": result.score,
             "signals": [r.code for r in result.reasons],
@@ -185,7 +235,8 @@ def screen_app(payload: ScreenRequest, db: Session = Depends(get_db)) -> ScreenR
     )
 
     return ScreenResponse(
-        app=AppOut.model_validate(record),
+        app=app_out,
+        metadata_source=metadata_source,
         score=result.score,
         raw_score=result.raw_score,
         band=result.band,

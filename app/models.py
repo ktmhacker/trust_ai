@@ -63,7 +63,15 @@ class DangerousCombo(Base):
 
 
 class ScreeningLog(Base):
-    """Audit trail: every screening decision, with the reasons that produced it."""
+    """Audit trail: every screening decision, with the reasons that produced it.
+
+    Holds enough to reconstruct a decision without re-running the engine:
+    `raw_score` alongside `score` shows whether the corroboration cap was
+    applied, `request_id` joins the row to the server logs for that request, and
+    `metadata_source` records whether the screened metadata came from the
+    catalogue or was supplied by the caller — an unverified submission must not
+    be indistinguishable from a real one after the fact.
+    """
 
     __tablename__ = "screening_log"
 
@@ -72,5 +80,8 @@ class ScreeningLog(Base):
     verdict: Mapped[str] = mapped_column(String(20))
     band: Mapped[str] = mapped_column(String(20))
     score: Mapped[int] = mapped_column(Integer)
+    raw_score: Mapped[int] = mapped_column(Integer, default=0)
+    metadata_source: Mapped[str] = mapped_column(String(20), default="catalogue")
+    request_id: Mapped[str] = mapped_column(String(64), default="-", index=True)
     reasons: Mapped[list] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

@@ -21,6 +21,11 @@ from .models import (
 )
 
 
+# Bound on any catalogue read. An unbounded listing is a denial-of-service
+# waiting for the catalogue to grow, and the README already promises a cap.
+MAX_RESULTS = 20
+
+
 def get_app_by_package(db: Session, package: str) -> App | None:
     stmt = select(App).where(App.package == package)   # bound parameter
     return db.execute(stmt).scalar_one_or_none()
@@ -32,17 +37,27 @@ def get_app_by_name(db: Session, name: str) -> App | None:
     return db.execute(stmt).scalars().first()
 
 
-def search_apps(db: Session, query: str, limit: int = 20) -> list[App]:
+def search_apps(db: Session, query: str, limit: int = MAX_RESULTS) -> list[App]:
     """Substring search for the frontend picker.
 
     The wildcards are added to the *value*, not to the SQL text, so the bound
-    parameter stays a parameter.
+    parameter stays a parameter. LIKE metacharacters inside the user's own text
+    are escaped first, so a query of "%" searches for a literal percent sign
+    rather than matching the whole catalogue.
     """
-    pattern = f"%{query.strip().lower()}%"
+    escaped = (
+        query.strip()
+        .lower()
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+    pattern = f"%{escaped}%"
     stmt = (
         select(App)
         .where(
-            func.lower(App.package).like(pattern) | func.lower(App.name).like(pattern)
+            func.lower(App.package).like(pattern, escape="\\")
+            | func.lower(App.name).like(pattern, escape="\\")
         )
         .order_by(App.name)
         .limit(limit)
@@ -50,8 +65,15 @@ def search_apps(db: Session, query: str, limit: int = 20) -> list[App]:
     return list(db.execute(stmt).scalars().all())
 
 
-def list_apps(db: Session) -> list[App]:
-    return list(db.execute(select(App).order_by(App.name)).scalars().all())
+def list_apps(db: Session, limit: int | None = MAX_RESULTS) -> list[App]:
+    """The catalogue, capped. `limit=None` is for internal callers that need
+    every row — the threat-intel loader derives allowlist titles and trusted
+    signatures from the whole catalogue, and silently truncating that would
+    quietly disable detection for whatever fell off the end."""
+    stmt = select(App).order_by(App.name)
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list(db.execute(stmt).scalars().all())
 
 
 def get_threat_intel(db: Session) -> ThreatIntel:
@@ -97,7 +119,7 @@ def load_threat_intel(db: Session) -> ThreatIntel:
             "signature": a.signature,
             "name": a.name,
         }
-        for a in list_apps(db)
+        for a in list_apps(db, limit=None)
     ]
     allowlist_titles = {
         a["package"]: a["name"]
@@ -117,7 +139,15 @@ def load_threat_intel(db: Session) -> ThreatIntel:
 
 
 def record_screening(
-    db: Session, package: str, verdict: str, band: str, score: int, reasons: list[dict]
+    db: Session,
+    package: str,
+    verdict: str,
+    band: str,
+    score: int,
+    reasons: list[dict],
+    raw_score: int = 0,
+    metadata_source: str = "catalogue",
+    request_id: str = "-",
 ) -> bool:
     """Append to the audit trail. Returns True if the write succeeded.
 
@@ -134,6 +164,9 @@ def record_screening(
                 verdict=verdict,
                 band=band,
                 score=score,
+                raw_score=raw_score,
+                metadata_source=metadata_source,
+                request_id=request_id,
                 reasons=reasons,
             )
         )
